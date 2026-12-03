@@ -1,5 +1,6 @@
 const bcrypt = require('bcryptjs');
 const { z } = require('zod');
+const { isValidTimeZone } = require('../services/payments/dates');
 const prisma = require('../lib/prisma');
 const { PASSWORD_MIN_LENGTH } = require('./authController');
 
@@ -8,6 +9,9 @@ const landlordUpdateSchema = z.object({
   lastName: z.string().min(1).optional(),
   phone: z.string().optional(),
   companyName: z.string().optional(),
+  // IANA zone ("America/Regina"). The payment assistant reads "today" and
+  // "yesterday" in this zone.
+  timezone: z.string().max(64).refine(isValidTimeZone, { message: 'Unknown time zone' }).optional(),
 });
 
 const tenantUpdateSchema = z.object({

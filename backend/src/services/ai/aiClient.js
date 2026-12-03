@@ -56,18 +56,38 @@ function throwTruncated() {
   throw err;
 }
 
+// The model declined the request (stop_reason "refusal"). Treated like a service
+// failure by callers: nothing is acted on, and they fall back or report it.
+function throwRefusal(response) {
+  const err = new Error('The AI model declined to answer this request.');
+  err.code = 'AI_REFUSAL';
+  err.category = response?.stop_details?.category || null;
+  throw err;
+}
+
 /**
  * Single entry point for every Claude call in the app.
- * @returns {Promise<string>} raw assistant text (content[0].text)
+ *
+ * Per-call options beyond the defaults in config/ai.js:
+ *   model           override AI_MODEL for this call
+ *   effort          output_config.effort ('low' | 'medium' | 'high' | ...), omitted when unset
+ *   refusalFallback opt into server-side refusal fallbacks (beta), so a safety decline
+ *                   on the primary model is retried on a fallback model inside the call
+ *
+ * @returns {Promise<string>} the assistant's text (thinking blocks are skipped)
  */
-async function createMessage({ system, messages, maxTokens = 1024, cachePrompt = true, retries = aiConfig.maxRetries, timeoutMs = aiConfig.timeoutMs }) {
+async function createMessage({
+  system, messages, maxTokens = 1024, cachePrompt = true, retries = aiConfig.maxRetries, timeoutMs = aiConfig.timeoutMs,
+  model = aiConfig.model, effort = null, refusalFallback = false,
+}) {
   if (aiConfig.provider === 'mock') {
     if (!mockHandler) {
       throw new Error('AI_PROVIDER=mock but no mock handler registered. Call aiClient.setMockHandler() first.');
     }
-    const result = await mockHandler({ system, messages, maxTokens });
+    const result = await mockHandler({ system, messages, maxTokens, model, effort });
     const { text, stopReason } = typeof result === 'string' ? { text: result, stopReason: 'end_turn' } : result;
     if (stopReason === 'max_tokens') throwTruncated();
+    if (stopReason === 'refusal') throwRefusal(result);
     return text;
   }
 
@@ -76,17 +96,29 @@ async function createMessage({ system, messages, maxTokens = 1024, cachePrompt =
     ? [{ type: 'text', text: system, ...(cachePrompt ? { cache_control: { type: 'ephemeral' } } : {}) }]
     : system;
 
+  const params = {
+    model,
+    max_tokens: maxTokens,
+    system: systemBlocks,
+    messages,
+    ...(effort ? { output_config: { effort } } : {}),
+  };
+
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
       const response = await withTimeout(
-        client.messages.create({ model: aiConfig.model, max_tokens: maxTokens, system: systemBlocks, messages }),
+        refusalFallback
+          ? client.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+          : client.messages.create(params),
         timeoutMs,
       );
-      const block = response.content?.[0];
-      if (!block || block.type !== 'text') throw new Error('Unexpected AI response shape (no text block)');
+      if (response.stop_reason === 'refusal') throwRefusal(response);
       if (response.stop_reason === 'max_tokens') throwTruncated();
-      return block.text;
+      // Models that think return thinking blocks before the answer; read the text.
+      const text = (response.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+      if (!text) throw new Error('Unexpected AI response shape (no text block)');
+      return text;
     } catch (err) {
       lastErr = err;
       if (attempt < retries && isRetryableError(err)) {

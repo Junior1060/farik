@@ -43,6 +43,31 @@ enum PaymentStatus {
   PARTIAL
 }
 
+// How a landlord says a rent payment reached them. Farik records reported payments;
+// it never moves money for these methods (STRIPE is the only one Farik processes).
+enum PaymentMethod {
+  E_TRANSFER
+  CASH
+  CHEQUE
+  BANK_TRANSFER
+  CREDIT_CARD
+  DEBIT_CARD
+  STRIPE
+  OTHER
+}
+
+enum RentReceiptStatus {
+  ACTIVE
+  REVERSED
+}
+
+enum AssistantActionStatus {
+  PENDING
+  EXECUTED
+  CANCELLED
+  EXPIRED
+}
+
 enum MaintenanceStatus {
   OPEN
   IN_PROGRESS
@@ -214,6 +239,9 @@ model LandlordProfile {
   stripeAccountId  String?
   stripeConnected  Boolean  @default(false)
 
+  // IANA zone used to read "today", "yesterday" and "this month" for this landlord.
+  timezone String @default("America/Regina")
+
   user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   properties   Property[]
   notices      Notice[]
@@ -226,6 +254,8 @@ model LandlordProfile {
   vendors      Vendor[]
   policyDefaults  AgentPolicyDefault[]
   policyOverrides AgentPolicyOverride[]
+  rentReceipts    RentReceipt[]
+  assistantConversations AssistantConversation[]
 
   @@map("landlord_profiles")
 }
@@ -253,6 +283,7 @@ model TenantProfile {
   notices              Notice[]
   conversationTenants  ConversationParticipant[]
   smsMessages          SmsMessage[]
+  rentReceipts         RentReceipt[]
 
   @@map("tenant_profiles")
 }
@@ -315,15 +346,20 @@ model Lease {
   payments Payment[]
   notices  Notice[]
   documents UploadedDocument[]
+  rentReceipts RentReceipt[]
 
   @@map("leases")
 }
 
+// One rent charge for one period: `amount` is what is due, `amountPaid` what has been
+// paid against it. Money recorded through the payment ledger reaches amountPaid via
+// PaymentAllocation rows; Stripe and the manual status edit set it directly.
 model Payment {
   id                    String        @id @default(cuid())
   leaseId               String
   tenantId              String
   amount                Float
+  amountPaid            Float         @default(0)
   dueDate               DateTime
   paidDate              DateTime?
   status                PaymentStatus @default(PENDING)
@@ -336,8 +372,123 @@ model Payment {
   lease           Lease          @relation(fields: [leaseId], references: [id], onDelete: Cascade)
   tenant          TenantProfile  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   transactionLogs TransactionLog[]
+  allocations     PaymentAllocation[]
 
   @@map("payments")
+}
+
+// A payment a landlord reports having received (an e-transfer, cash, a cheque).
+// Rows are never edited or deleted: a reversal marks the receipt REVERSED, and a
+// correction reverses it and records a replacement that points back at it, so the
+// full history of what was recorded, by whom and why, stays in the ledger.
+model RentReceipt {
+  id                String            @id @default(cuid())
+  landlordId        String
+  leaseId           String
+  tenantId          String
+  amount            Float
+  receivedDate      DateTime
+  method            PaymentMethod?
+  note              String?
+  // ASSISTANT (the Payments page assistant) | MANUAL
+  source            String            @default("ASSISTANT")
+  status            RentReceiptStatus @default(ACTIVE)
+  idempotencyKey    String?
+  replacesReceiptId String?           @unique
+  createdByUserId   String
+  reversedAt        DateTime?
+  reversedByUserId  String?
+  reversalReason    String?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  landlord    LandlordProfile     @relation(fields: [landlordId], references: [id], onDelete: Cascade)
+  lease       Lease               @relation(fields: [leaseId], references: [id], onDelete: Cascade)
+  tenant      TenantProfile       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  replaces    RentReceipt?        @relation("ReceiptCorrection", fields: [replacesReceiptId], references: [id])
+  replacedBy  RentReceipt?        @relation("ReceiptCorrection")
+  allocations PaymentAllocation[]
+
+  @@unique([landlordId, idempotencyKey])
+  @@index([leaseId, status])
+  @@index([landlordId, createdAt])
+  @@map("rent_receipts")
+}
+
+// How much of one receipt was applied to one rent charge. Kept after a reversal
+// (the receipt's status says whether it still counts) so the ledger can be replayed.
+model PaymentAllocation {
+  id        String   @id @default(cuid())
+  receiptId String
+  paymentId String
+  amount    Float
+  createdAt DateTime @default(now())
+
+  receipt RentReceipt @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  payment Payment     @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+
+  @@index([receiptId])
+  @@index([paymentId])
+  @@map("payment_allocations")
+}
+
+// One Payments-page assistant conversation. `context` carries what follow-up
+// messages refer to (the last tenant discussed, a question awaiting an answer).
+model AssistantConversation {
+  id         String   @id @default(cuid())
+  landlordId String
+  context    Json     @default("{}")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  landlord LandlordProfile    @relation(fields: [landlordId], references: [id], onDelete: Cascade)
+  messages AssistantMessage[]
+  actions  AssistantAction[]
+
+  @@index([landlordId, updatedAt])
+  @@map("assistant_conversations")
+}
+
+model AssistantMessage {
+  id              String   @id @default(cuid())
+  conversationId  String
+  // USER | ASSISTANT
+  role            String
+  content         String
+  payload         Json?
+  // Set by the browser on USER messages, so a retried send is answered once.
+  clientMessageId String?
+  replyToId       String?
+  createdAt       DateTime @default(now())
+
+  conversation AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, clientMessageId])
+  @@index([conversationId, createdAt])
+  @@map("assistant_messages")
+}
+
+// A change the assistant prepared and is holding for the landlord's explicit OK:
+// ambiguous, bulk, duplicate-looking or destructive. `command` is the validated,
+// fully resolved command that confirming will execute — never raw model output.
+model AssistantAction {
+  id             String                @id @default(cuid())
+  landlordId     String
+  conversationId String
+  // RECORD_PAYMENT | CORRECT_PAYMENT | REVERSE_PAYMENT
+  kind           String
+  status         AssistantActionStatus @default(PENDING)
+  command        Json
+  result         Json?
+  expiresAt      DateTime
+  resolvedAt     DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  conversation AssistantConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([landlordId, status])
+  @@map("assistant_actions")
 }
 
 model TransactionLog {

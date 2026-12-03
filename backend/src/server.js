@@ -50,6 +50,7 @@ app.use('/api/properties', require('./routes/properties'));
 app.use('/api/tenants', require('./routes/tenants'));
 app.use('/api/leases', require('./routes/leases'));
 app.use('/api/payments', require('./routes/payments'));
+app.use('/api/payment-assistant', require('./routes/paymentAssistant'));
 app.use('/api/messages', require('./routes/messages'));
 app.use('/api/notices', require('./routes/notices'));
 app.use('/api/maintenance', require('./routes/maintenance'));

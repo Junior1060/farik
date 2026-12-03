@@ -2,8 +2,33 @@ import { format, formatDistanceToNow, differenceInDays } from 'date-fns';
 
 // Farik is a Saskatchewan product and Stripe checkout already charges in CAD
 // (see backend/src/controllers/stripeController.js), so amounts render as CAD.
-export const formatCurrency = (amount) =>
-  new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD', minimumFractionDigits: 0 }).format(amount);
+// Whole dollars stay whole ("$1,200"); anything with cents shows both digits ("$450.50").
+export const formatCurrency = (amount) => {
+  const n = Number(amount) || 0;
+  const whole = Math.round(n * 100) % 100 === 0;
+  return new Intl.NumberFormat('en-CA', {
+    style: 'currency', currency: 'CAD', minimumFractionDigits: whole ? 0 : 2, maximumFractionDigits: 2,
+  }).format(n);
+};
+
+const METHOD_LABELS = {
+  E_TRANSFER: 'E-transfer',
+  CASH: 'Cash',
+  CHEQUE: 'Cheque',
+  BANK_TRANSFER: 'Bank transfer',
+  CREDIT_CARD: 'Credit card',
+  DEBIT_CARD: 'Debit card',
+  STRIPE: 'Card (Stripe)',
+  OTHER: 'Other',
+};
+
+/** How a rent payment came in: the method on its recorded receipt, or Stripe. */
+export const paymentMethodLabel = (payment) => {
+  const methods = [...new Set((payment?.allocations || []).map((a) => a.receipt?.method).filter(Boolean))];
+  if (methods.length) return methods.map((m) => METHOD_LABELS[m] || m).join(', ');
+  if (payment?.stripeSessionId && payment?.status === 'PAID') return METHOD_LABELS.STRIPE;
+  return null;
+};
 
 export const formatDate = (date) => format(new Date(date), 'MMM d, yyyy');
 

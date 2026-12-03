@@ -64,3 +64,60 @@ describe('aiClient — real provider timeout/retry behavior', () => {
     expect(attempts).toBe(1); // not retried — the same input truncates the same way every time
   });
 });
+
+describe('aiClient — model, effort, refusals and server-side fallback', () => {
+  let aiClient;
+  let mockCreate;
+  let mockBetaCreate;
+
+  beforeEach(() => {
+    jest.resetModules();
+    process.env.AI_PROVIDER = 'anthropic';
+    mockCreate = jest.fn();
+    mockBetaCreate = jest.fn();
+    jest.doMock('@anthropic-ai/sdk', () => jest.fn().mockImplementation(() => ({
+      messages: { create: mockCreate },
+      beta: { messages: { create: mockBetaCreate } },
+    })));
+    aiClient = require('../../../src/services/ai/aiClient');
+  });
+
+  afterEach(() => {
+    process.env.AI_PROVIDER = 'mock';
+    jest.dontMock('@anthropic-ai/sdk');
+    jest.resetModules();
+  });
+
+  it('sends the requested model and effort', async () => {
+    mockCreate.mockResolvedValue({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
+    await aiClient.createMessage({ system: 's', messages: [], model: 'claude-opus-5-5', effort: 'low', retries: 0 });
+    expect(mockCreate.mock.calls[0][0]).toMatchObject({ model: 'claude-opus-5-5', output_config: { effort: 'low' } });
+  });
+
+  it('leaves effort out when none is given', async () => {
+    mockCreate.mockResolvedValue({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
+    await aiClient.createMessage({ system: 's', messages: [], retries: 0 });
+    expect(mockCreate.mock.calls[0][0]).not.toHaveProperty('output_config');
+  });
+
+  it('uses the server-side fallback beta when asked', async () => {
+    mockBetaCreate.mockResolvedValue({ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' });
+    await aiClient.createMessage({ system: 's', messages: [], refusalFallback: true, retries: 0 });
+    expect(mockCreate).not.toHaveBeenCalled();
+    expect(mockBetaCreate.mock.calls[0][0]).toMatchObject({ betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' });
+  });
+
+  it('turns a refusal into a distinct error and does not retry it', async () => {
+    mockCreate.mockResolvedValue({ content: [], stop_reason: 'refusal' });
+    await expect(aiClient.createMessage({ system: 's', messages: [], retries: 2 })).rejects.toMatchObject({ code: 'AI_REFUSAL' });
+    expect(mockCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads the answer past any thinking blocks', async () => {
+    mockCreate.mockResolvedValue({
+      content: [{ type: 'thinking', thinking: 'working it out' }, { type: 'text', text: '{"intent":"help"}' }],
+      stop_reason: 'end_turn',
+    });
+    await expect(aiClient.createMessage({ system: 's', messages: [], retries: 0 })).resolves.toBe('{"intent":"help"}');
+  });
+});

@@ -34,4 +34,15 @@ const perUserCostLimiter = rateLimit({
   message: { error: 'You are doing that too often. Please wait a few minutes and try again.' },
 });
 
-module.exports = { authLimiter, costSensitiveLimiter, perUserCostLimiter };
+// The payment assistant: each message can make one AI call. Per account, generous
+// enough for a landlord working through a stack of e-transfers.
+const assistantLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => (req.user?.id ? `assistant:${req.user.id}` : ipKeyGenerator(req.ip)),
+  message: { error: 'You are sending messages too quickly. Please wait a few minutes and try again.' },
+});
+
+module.exports = { authLimiter, costSensitiveLimiter, perUserCostLimiter, assistantLimiter };

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { User, Lock, CheckCircle, AlertCircle, Building2, CreditCard, ExternalLink, RefreshCw } from 'lucide-react';
+import { User, Lock, CheckCircle, AlertCircle, Building2, CreditCard, ExternalLink, RefreshCw, Clock } from 'lucide-react';
 import PageHeader from '../components/ui/PageHeader';
 import { useAuth } from '../context/AuthContext';
 import { updateProfile, changePassword } from '../services/profileService';
@@ -35,6 +35,28 @@ const ProfilePage = () => {
   );
 };
 
+const CANADIAN_TIME_ZONES = [
+  { value: 'America/St_Johns', label: 'Newfoundland (St. John’s)' },
+  { value: 'America/Halifax', label: 'Atlantic (Halifax)' },
+  { value: 'America/Toronto', label: 'Eastern (Toronto)' },
+  { value: 'America/Winnipeg', label: 'Central (Winnipeg)' },
+  { value: 'America/Regina', label: 'Saskatchewan (Regina)' },
+  { value: 'America/Edmonton', label: 'Mountain (Edmonton)' },
+  { value: 'America/Vancouver', label: 'Pacific (Vancouver)' },
+  { value: 'America/Whitehorse', label: 'Yukon (Whitehorse)' },
+];
+
+// The Canadian zones, plus the saved zone and this browser's zone if they are elsewhere.
+const timeZoneOptions = (saved) => {
+  const options = [...CANADIAN_TIME_ZONES];
+  let browser = null;
+  try { browser = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { /* unavailable */ }
+  for (const tz of [saved, browser]) {
+    if (tz && !options.some((o) => o.value === tz)) options.push({ value: tz, label: tz.replace(/_/g, ' ') });
+  }
+  return options;
+};
+
 const ProfileInfoCard = ({ user, profile }) => {
   const [success, setSuccess] = useState('');
   const [error, setError] = useState('');
@@ -44,6 +66,7 @@ const ProfileInfoCard = ({ user, profile }) => {
       lastName: profile?.lastName || '',
       phone: profile?.phone || '',
       companyName: profile?.companyName || '',
+      timezone: profile?.timezone || 'America/Regina',
     },
   });
 
@@ -112,6 +135,17 @@ const ProfileInfoCard = ({ user, profile }) => {
           <div>
             <label className="label flex items-center gap-1.5"><Building2 size={13} /> Company name (optional)</label>
             <input className="input" placeholder="Your property group name" {...register('companyName')} />
+          </div>
+        )}
+        {user?.role === 'LANDLORD' && (
+          <div>
+            <label className="label flex items-center gap-1.5" htmlFor="profile-timezone"><Clock size={13} /> Time zone</label>
+            <select id="profile-timezone" className="input" {...register('timezone')}>
+              {timeZoneOptions(profile?.timezone).map((tz) => (
+                <option key={tz.value} value={tz.value}>{tz.label}</option>
+              ))}
+            </select>
+            <p className="text-xs text-slate-400 mt-1">The payment assistant reads &ldquo;today&rdquo; and &ldquo;yesterday&rdquo; in this time zone.</p>
           </div>
         )}
         <div className="pt-2">

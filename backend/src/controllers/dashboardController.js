@@ -27,9 +27,11 @@ const getSummary = async (req, res, next) => {
       },
     });
 
-    const totalCollected = payments.filter((p) => p.status === 'PAID' || p.status === 'PARTIAL').reduce((sum, p) => sum + p.amount, 0);
-    const totalPending = payments.filter((p) => p.status === 'PENDING').reduce((sum, p) => sum + p.amount, 0);
-    const totalOverdue = payments.filter((p) => p.status === 'OVERDUE').reduce((sum, p) => sum + p.amount, 0);
+    // Money received (including part payments) and what is still owed.
+    const owing = (p) => Math.max(0, Math.round(p.amount * 100) - Math.round((p.amountPaid || 0) * 100));
+    const totalCollected = payments.reduce((sum, p) => sum + Math.round((p.amountPaid || 0) * 100), 0) / 100;
+    const totalPending = payments.filter((p) => p.status === 'PENDING').reduce((sum, p) => sum + owing(p), 0) / 100;
+    const totalOverdue = payments.filter((p) => p.status === 'OVERDUE').reduce((sum, p) => sum + owing(p), 0) / 100;
 
     // Monthly rent totals
     const activeLeases = await prisma.lease.findMany({

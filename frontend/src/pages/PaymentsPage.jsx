@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { CreditCard, Plus, Edit2, CheckCircle, DollarSign, Clock, AlertCircle } from 'lucide-react';
 import PageHeader from '../components/ui/PageHeader';
@@ -8,11 +8,12 @@ import EmptyState from '../components/ui/EmptyState';
 import LoadingSpinner from '../components/ui/LoadingSpinner';
 import Modal from '../components/ui/Modal';
 import StatCard from '../components/ui/StatCard';
+import PaymentAssistant from '../components/payments/PaymentAssistant';
 import useFetch from '../hooks/useFetch';
 import { getPayments, updatePayment, createPayment } from '../services/paymentService';
 import { getTenants } from '../services/tenantService';
 import { getLeases } from '../services/leaseService';
-import { formatDate, formatCurrency, fullName } from '../utils/formatters';
+import { formatDate, formatCurrency, fullName, paymentMethodLabel } from '../utils/formatters';
 import { useForm } from 'react-hook-form';
 
 const PaymentsPage = () => {
@@ -20,6 +21,9 @@ const PaymentsPage = () => {
   const [statusFilter, setStatusFilter] = useState('');
   const [editPayment, setEditPayment] = useState(null);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [highlightIds, setHighlightIds] = useState([]);
+  const [actionError, setActionError] = useState('');
+  const [editError, setEditError] = useState('');
 
   const { data, loading, error, refetch } = useFetch(getPayments);
   const { data: tenantsData } = useFetch(getTenants);
@@ -42,18 +46,40 @@ const PaymentsPage = () => {
     return matchSearch && matchStatus;
   });
 
+  // "View payment" on an assistant card: filter the table to that tenant and point
+  // at the rent rows the payment was applied to.
+  const viewPayment = ({ tenantFilter, chargeIds = [] }) => {
+    setStatusFilter('');
+    if (tenantFilter) setSearch(tenantFilter);
+    setHighlightIds(chargeIds || []);
+  };
+
+  useEffect(() => {
+    if (!highlightIds.length) return undefined;
+    const row = document.getElementById(`payment-row-${highlightIds[0]}`);
+    if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const timer = setTimeout(() => setHighlightIds([]), 6000);
+    return () => clearTimeout(timer);
+  }, [highlightIds, data]);
+
   const openEdit = (payment) => {
+    setEditError('');
     setEditPayment(payment);
     reset({ status: payment.status, paidDate: payment.paidDate?.slice(0, 10) || '' });
   };
 
   const onEditSubmit = async (values) => {
-    await updatePayment(editPayment.id, {
-      status: values.status,
-      paidDate: values.paidDate || null,
-    });
-    setEditPayment(null);
-    refetch();
+    setEditError('');
+    try {
+      await updatePayment(editPayment.id, {
+        status: values.status,
+        paidDate: values.paidDate || null,
+      });
+      setEditPayment(null);
+      refetch();
+    } catch (err) {
+      setEditError(err?.response?.data?.error || 'Could not update this payment.');
+    }
   };
 
   const onAddSubmit = async (values) => {
@@ -72,11 +98,18 @@ const PaymentsPage = () => {
   };
 
   const markPaid = async (payment) => {
-    await updatePayment(payment.id, { status: 'PAID', paidDate: new Date().toISOString().slice(0, 10) });
-    refetch();
+    setActionError('');
+    try {
+      await updatePayment(payment.id, { status: 'PAID', paidDate: new Date().toISOString().slice(0, 10) });
+      refetch();
+    } catch (err) {
+      setActionError(err?.response?.data?.error || 'Could not mark this payment paid.');
+    }
   };
 
-  if (loading) return <div className="flex items-center justify-center h-64"><LoadingSpinner size="lg" /></div>;
+  // Only the first load replaces the page with a spinner; a refresh after the
+  // assistant records a payment keeps the conversation on screen.
+  if (loading && !data) return <div className="flex items-center justify-center h-64"><LoadingSpinner size="lg" /></div>;
 
   return (
     <div>
@@ -98,6 +131,8 @@ const PaymentsPage = () => {
         <StatCard title="Partial" value={formatCurrency(summary.totalPartial || 0)} icon={DollarSign} iconBg="bg-blue-50" iconColor="text-blue-600" />
       </div>
 
+      <PaymentAssistant onDataChanged={refetch} onViewPayment={viewPayment} />
+
       <div className="card mb-5">
         <SearchFilterBar value={search} onChange={setSearch} placeholder="Search by tenant or unit...">
           <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="input w-auto">
@@ -110,7 +145,7 @@ const PaymentsPage = () => {
         </SearchFilterBar>
       </div>
 
-      {error && <div className="bg-red-50 text-red-700 px-4 py-3 rounded-xl text-sm mb-4">{error}</div>}
+      {(error || actionError) && <div className="bg-red-50 text-red-700 px-4 py-3 rounded-xl text-sm mb-4">{actionError || error}</div>}
 
       {payments.length === 0 ? (
         <EmptyState
@@ -138,7 +173,11 @@ const PaymentsPage = () => {
               </thead>
               <tbody className="divide-y divide-slate-50/80">
                 {filtered.map((p) => (
-                  <tr key={p.id} className="hover:bg-surface-50 transition-colors">
+                  <tr
+                    key={p.id}
+                    id={`payment-row-${p.id}`}
+                    className={`transition-colors ${highlightIds.includes(p.id) ? 'bg-indigo-50/70' : 'hover:bg-surface-50'}`}
+                  >
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-2.5">
                         <div className="w-8 h-8 bg-indigo-100 text-indigo-700 rounded-full flex items-center justify-center text-xs font-bold flex-shrink-0">
@@ -155,12 +194,16 @@ const PaymentsPage = () => {
                     </td>
                     <td className="px-4 py-4">
                       <p className="text-sm font-semibold text-slate-800">{formatCurrency(p.amount)}</p>
+                      {p.amountPaid > 0 && p.amountPaid < p.amount && (
+                        <p className="text-xs text-slate-500">{formatCurrency(p.amountPaid)} paid</p>
+                      )}
                     </td>
                     <td className="px-4 py-4 hidden sm:table-cell">
                       <p className="text-sm text-slate-600">{formatDate(p.dueDate)}</p>
                     </td>
                     <td className="px-4 py-4 hidden lg:table-cell">
                       <p className="text-sm text-slate-600">{p.paidDate ? formatDate(p.paidDate) : '—'}</p>
+                      {paymentMethodLabel(p) && <p className="text-xs text-slate-400">{paymentMethodLabel(p)}</p>}
                     </td>
                     <td className="px-4 py-4">
                       <PaymentStatusBadge status={p.status} />
@@ -196,6 +239,7 @@ const PaymentsPage = () => {
       {/* Edit status modal */}
       <Modal open={!!editPayment} onClose={() => setEditPayment(null)} title="Update Payment">
         <form onSubmit={handleSubmit(onEditSubmit)} className="space-y-4">
+          {editError && <div className="bg-red-50 text-red-700 px-3 py-2.5 rounded-xl text-sm">{editError}</div>}
           <div>
             <label className="label">Status</label>
             <select className="input" {...register('status')}>

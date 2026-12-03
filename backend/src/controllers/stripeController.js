@@ -1,5 +1,6 @@
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const prisma = require('../lib/prisma');
+const { lockLeases } = require('../services/payments/ledgerService');
 
 const PLATFORM_FEE_PERCENT = 0.01; // 1%
 
@@ -177,7 +178,12 @@ const createCheckoutSession = async (req, res, next) => {
       // Expired or unknown: fall through and start a fresh session.
     }
 
-    const amountCents = Math.round(payment.amount * 100);
+    // Only what is still owed: part of this rent may already have been received
+    // (a part payment the landlord recorded).
+    const amountCents = Math.round(payment.amount * 100) - Math.round((payment.amountPaid || 0) * 100);
+    if (amountCents <= 0) {
+      return res.status(400).json({ error: 'This payment has already been paid.' });
+    }
     const feeCents = Math.round(amountCents * PLATFORM_FEE_PERCENT);
     const unit = payment.lease.unit;
     const property = unit.property;
@@ -293,37 +299,63 @@ const handleWebhook = async (req, res) => {
       console.error(`⚠️ Webhook: payment ${paymentId} was already PAID via session ${payment.stripeSessionId}; session ${session.id} also settled — possible double charge, review in Stripe`);
     }
 
-    const amountPaid = session.amount_total / 100;
+    const settledCents = session.amount_total;
     const feeTaken = Math.round(session.amount_total * PLATFORM_FEE_PERCENT) / 100;
 
-    await prisma.payment.update({
-      where: { id: paymentId },
-      data: {
-        status: 'PAID',
-        paidDate: new Date(),
-        stripeSessionId: session.id,
-        stripePaymentIntentId: session.payment_intent,
-      },
-    });
+    // The same lease lock the payment assistant's ledger and manual edits take, and a
+    // fresh read under it, so a payment recorded at the same moment is neither
+    // overwritten nor overwrites this one. The card payment adds to what was already
+    // received for this rent (a part payment) instead of replacing it.
+    const outcome = await prisma.$transaction(async (tx) => {
+      await lockLeases(tx, [payment.leaseId]);
+      if (await tx.transactionLog.findFirst({ where: { stripeSessionId: session.id } })) return { duplicate: true };
+      const current = (await tx.payment.findUnique({ where: { id: paymentId } })) || payment;
+      const dueCents = Math.round(current.amount * 100);
+      const beforeCents = Math.round((current.amountPaid || 0) * 100);
+      const afterCents = Math.min(dueCents, beforeCents + settledCents);
+      const overpaidCents = beforeCents + settledCents - afterCents;
 
-    await prisma.transactionLog.create({
-      data: {
-        paymentId,
-        leaseId,
-        tenantId,
-        landlordId,
-        stripeSessionId: session.id,
-        amount: amountPaid,
-        fee: feeTaken,
-        currency: session.currency || 'cad',
-        status: 'completed',
-        metadata: doubleCharge
-          ? { ...(session.metadata || {}), duplicateOfSession: payment.stripeSessionId }
-          : session.metadata,
-      },
-    });
+      await tx.payment.update({
+        where: { id: paymentId },
+        data: {
+          status: afterCents >= dueCents ? 'PAID' : 'PARTIAL',
+          amountPaid: afterCents / 100,
+          paidDate: new Date(),
+          stripeSessionId: session.id,
+          stripePaymentIntentId: session.payment_intent,
+        },
+      });
 
-    console.log(`✅ Payment ${paymentId} marked PAID via Stripe session ${session.id}`);
+      const metadata = { ...(session.metadata || {}) };
+      if (doubleCharge) metadata.duplicateOfSession = payment.stripeSessionId;
+      if (overpaidCents > 0) metadata.overpaidCents = overpaidCents;
+      await tx.transactionLog.create({
+        data: {
+          paymentId,
+          leaseId,
+          tenantId,
+          landlordId,
+          stripeSessionId: session.id,
+          amount: settledCents / 100,
+          fee: feeTaken,
+          currency: session.currency || 'cad',
+          status: 'completed',
+          metadata: doubleCharge || overpaidCents > 0 ? metadata : session.metadata,
+        },
+      });
+      return { duplicate: false, overpaidCents };
+    }, { maxWait: 10000, timeout: 20000 });
+
+    if (outcome.duplicate) {
+      console.log(`Webhook: session ${session.id} already recorded, skipping duplicate delivery`);
+      return res.json({ received: true, duplicate: true });
+    }
+    if (outcome.overpaidCents > 0) {
+      // Money arrived by card for rent already (partly) recorded as received another
+      // way. It moved, so it is logged; a person needs to refund or credit it.
+      console.error(`⚠️ Webhook: session ${session.id} settled ${outcome.overpaidCents / 100} more than was owing on payment ${paymentId} — review in Stripe`);
+    }
+    console.log(`✅ Payment ${paymentId} updated via Stripe session ${session.id}`);
   } catch (err) {
     console.error('Webhook DB error:', err);
     return res.status(500).json({ error: 'Database update failed.' });

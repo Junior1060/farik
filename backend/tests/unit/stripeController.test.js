@@ -7,6 +7,8 @@ jest.mock('stripe', () => jest.fn(() => mockStripe));
 const mockPrisma = {
   payment: { findUnique: jest.fn(), update: jest.fn() },
   transactionLog: { findFirst: jest.fn(), create: jest.fn() },
+  $queryRaw: jest.fn(),
+  $transaction: jest.fn(),
 };
 jest.mock('../../src/lib/prisma', () => mockPrisma);
 
@@ -44,6 +46,8 @@ function webhookReq(session, type = 'checkout.session.completed') {
 }
 
 beforeEach(() => {
+  mockPrisma.$transaction.mockImplementation((fn) => fn(mockPrisma));
+  mockPrisma.$queryRaw.mockResolvedValue([]);
   mockPrisma.payment.findUnique.mockResolvedValue({ ...PAYMENT });
   mockPrisma.payment.update.mockResolvedValue({});
   mockPrisma.transactionLog.findFirst.mockResolvedValue(null);
@@ -55,6 +59,45 @@ beforeEach(() => {
 });
 
 afterEach(() => jest.restoreAllMocks());
+
+describe('handleWebhook — ledger-safe paid amounts', () => {
+  it('locks the lease and adds the card payment to a part payment already received', async () => {
+    mockPrisma.payment.findUnique.mockResolvedValue({ ...PAYMENT, status: 'PARTIAL', amountPaid: 600 });
+    const res = mockRes();
+    await stripeController.handleWebhook(webhookReq(settledSession({ amount_total: 85050 })), res);
+
+    expect(res.statusCode).toBe(200);
+    expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.$queryRaw).toHaveBeenCalled();
+    expect(mockPrisma.payment.update.mock.calls[0][0].data).toMatchObject({ status: 'PAID', amountPaid: 1450.5 });
+    expect(mockPrisma.transactionLog.create.mock.calls[0][0].data.amount).toBe(850.5);
+  });
+
+  it('never records more than is owing, and flags the excess for a person', async () => {
+    // The landlord recorded cash for this rent while the tenant's checkout was open.
+    mockPrisma.payment.findUnique
+      .mockResolvedValueOnce({ ...PAYMENT })
+      .mockResolvedValueOnce({ ...PAYMENT, status: 'PAID', amountPaid: 1450.5 });
+    const res = mockRes();
+    await stripeController.handleWebhook(webhookReq(settledSession()), res);
+
+    expect(mockPrisma.payment.update.mock.calls[0][0].data).toMatchObject({ status: 'PAID', amountPaid: 1450.5 });
+    expect(mockPrisma.transactionLog.create.mock.calls[0][0].data.metadata).toMatchObject({ overpaidCents: 145050 });
+    expect(console.error).toHaveBeenCalled();
+  });
+
+  it('treats a delivery that raced past the first duplicate check as a duplicate', async () => {
+    mockPrisma.transactionLog.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'tx-1', stripeSessionId: 'cs_new' });
+    const res = mockRes();
+    await stripeController.handleWebhook(webhookReq(settledSession()), res);
+
+    expect(res.body).toEqual({ received: true, duplicate: true });
+    expect(mockPrisma.payment.update).not.toHaveBeenCalled();
+    expect(mockPrisma.transactionLog.create).not.toHaveBeenCalled();
+  });
+});
 
 describe('handleWebhook — checkout.session.completed', () => {
   it('400s and touches nothing when the signature does not verify', async () => {

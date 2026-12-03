@@ -115,12 +115,18 @@ async function main() {
   }
 
   // --- Payments ---
+  // A payment row is a rent charge: amount is what is due, amountPaid what came in.
+  // seedData lists a part payment by the amount received, so the charge is the rent.
+  const rentByLease = Object.fromEntries(data.leases.map((l) => [l.key, l.monthlyRent]));
   for (const p of data.payments) {
+    const due = p.isPartial ? rentByLease[p.leaseKey] : p.amount;
+    const paid = p.status === 'PAID' ? p.amount : p.isPartial ? p.amount : 0;
     await prisma.payment.create({
       data: {
         leaseId: leaseIds[p.leaseKey],
         tenantId: tenantIds[p.tenantKey],
-        amount: p.amount,
+        amount: due,
+        amountPaid: paid,
         dueDate: p.dueDate,
         paidDate: p.paidDate,
         status: p.status,
